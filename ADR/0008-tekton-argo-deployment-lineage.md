@@ -8,157 +8,395 @@ reviewers: []
 tags: [pipelines, gitops, traceability]
 ---
 
-# ADR-0008: Tekton-to-Argo deployment lineage
+# ADR-0008: Tekton to Argo deployment lineage
+
+## Prerequisites
+
+[Tekton PipelineRuns](https://tekton.dev/docs/pipelines/pipelineruns/) execute builds. A run UID identifies one execution; an image digest identifies image content.
+
+[Argo CD](https://argo-cd.readthedocs.io/en/stable/core_concepts/) applies deployment configuration from Git. An [Application](https://argo-cd.readthedocs.io/en/stable/user-guide/application-specification/) identifies its source and destination; an [ApplicationSet](https://argo-cd.readthedocs.io/en/stable/user-guide/application-set/) generates Applications, often for different environments. The deployment repository is the GitOps repository. A sync applies its configuration. Synced/Healthy status describes current state; it does not identify the image an earlier Pod ran.
 
 ## Context
 
-> Given a running Kubernetes application, can we trace its image back to a source commit and the Tekton PipelineRuns that built it, even after those runs or earlier rollout resources are deleted?
+Given a running application, which source commit and PipelineRuns produced its images, even after earlier runs and rollout resources disappear?
 
-To answer this after a run is deleted, we need to save its build details alongside the workload's image information.
+Two different executions can produce identical content. These illustrative run UIDs differ, while the image digest is the same; the digest is shortened.
 
-Several runs can produce the same image. Without a promotion record naming the selected run, return the possible builds.
+```mermaid
+flowchart TB
+  R1["Run UID<br/>11111111-1111-4111-8111-111111111111"] --> I["Image digest<br/>sha256:abcd...7890"]
+  R2["Run UID<br/>22222222-2222-4222-8222-222222222222"] --> I
+```
+
+We must save the relationship between the selected run, its image and the GitOps change. Argo applies that change but cannot infer the selected run from identical images. If the relationship was never captured, a query must list matching runs and explain that the selected run is unknown.
 
 ## Scope
 
-Start with an optional OpenShift Pipelines integration that traces Tekton builds to Argo CD workloads. The first prototype follows Deployment ownership through ReplicaSets to Pods. Use saved checkout results and declared image outputs. Record which build was promoted.
-
-Use the Konflux build-service deployment as the reference workflow for the Tekton/Argo adapters. Konflux is the workload being traced, not a required platform integration. Reading Konflux Snapshot or Release CRDs and automating promotion remain out of scope. This also excludes a new signing service or new core Tekton APIs/CRDs. Keep full artifacts and logs in their existing stores.
+Provide an optional OpenShift Pipelines integration for Tekton builds and Argo workloads, initially Deployments, ReplicaSets and Pods. Use Konflux build-service as the reference workload; other installations need not use Konflux. Exclude promotion automation, Snapshot/Release ingestion, new core Tekton APIs and signing services. Full artifacts and logs stay in existing stores.
 
 ## Decision Drivers
 
-Keep run details after pruning so a query can still reach the build's source commit. Store deployment history separately from the CI archive, with its own retention settings.
+Retain deployment history independently of CI pruning. Preserve evidence behind each relationship and make incomplete answers useful.
 
 ## Decision
 
-Use CDEvents v0.5.1 with a versioned lineage profile. Prefer a separate Go collector/query service backed by PostgreSQL outside etcd. This projection stores the collected resource IDs and their relationships. Results keeps the CI archive; artifact content stays in OCI registries.
+Build lineage on retained CDEvents. They are the shared record of what happened across builds, promotion and deployment. Producers or adapters create the events; ingestion validates and preserves them; queries follow event relationships and their supporting evidence. CDEvents is the contract, not an optional export format.
 
-PostgreSQL lets us save an event and its links in one transaction, then query those relationships with SQL. Compare this service with an extension to Results using the same fixtures. That comparison needs to cover who owns the query API and how long each option keeps deployment history.
+Use CDEvents v0.5.1 with a versioned lineage profile: agreed identity fields, evidence references and relationship rules, numbered so consumers know which rules apply. Kubernetes ownership, image resolution and promotion observations must enter that contract too; database links cannot become a second, unexplained source of lineage.
+
+Prefer a Go lineage service with PostgreSQL outside etcd for the retained events and query view. Results remains the CI archive; registries retain artifact content. Reuse existing event receivers/transformers where they meet the contract, and compare storage in Results before accepting placement. The design adds no lineage CRDs or writes to Tekton/Argo reconciliation.
 
 ### Architectural Overview
 
 ```mermaid
 flowchart TB
-  T["Tekton API + Results<br/>Run inputs and outputs"]
-  G["Git hosting read APIs<br/>Promotion PR and GitOps commits"]
-  A["Argo CD API<br/>Application and GitOps revision"]
-  K["Kubernetes API<br/>Workload ownership and Pods"]
-  O["OCI registry<br/>Digest and manifest descriptors"]
-  C["Read-only Go collectors<br/>Capture scoped observations"]
-  N["CDEvents v0.5.1 profile<br/>Validate identities and evidence"]
-  P[("PostgreSQL outside etcd<br/>Retained events, links and references")]
-  U["Running application<br/>or recorded resource UID"]
-  Q["Authorized lineage query<br/>Traverse retained evidence"]
-  R["Source commit + PipelineRuns + images<br/>Evidence, gaps and ambiguity"]
-  T --> C
-  G --> C
-  A --> C
-  K --> C
-  O --> C
+  T["Tekton native CloudEvents<br/>PipelineRun / TaskRun"] --> C["Producer adapters<br/>map source facts into CDEvents"]
+  A["Argo CD Notifications<br/>templated webhooks"] --> C
+  X["Already-conformant CDEvents"] --> N["CDEvents ingestion boundary<br/>validate envelope, profile and identity"]
+  G["Git promotion records"] --> E["Read-only evidence collection<br/>emit linked observation events"]
+  K["Kubernetes ownership / Pods"] --> E
+  O["OCI descriptors + Results"] --> E
   C --> N
-  N -->|"Commit before advancing capture cursor"| P
-  U --> Q
+  E --> N
+  N -->|"Commit before acknowledging or checkpointing"| P[("PostgreSQL outside etcd<br/>Original CDEvents + evidence<br/>versioned relationship view")]
+  U["Running application<br/>or saved resource UID"] --> Q["Authorize query and follow saved links"]
   P --> Q
-  Q --> R
+  Q --> R["Per-container images, source and runs<br/>Evidence, missing links and candidate builds"]
 ```
-
-Collectors validate the fields they read before saving them. The query service checks access before following the stored links. It shows the reported container image with its build and source details, or marks the missing link.
 
 ### Implementation Details
 
-#### Reference deployment: Konflux build-service
+The lineage service has the following four components:
 
-The reference is Konflux's own build-service deployment. At the pinned source revision, its Tekton build declares IMAGE_URL, IMAGE_DIGEST, CHAINS-GIT_URL and CHAINS-GIT_COMMIT results. In infra-deployments, a separate promotion PipelineRun proposes changing the production overlay to the staging source reference and image tag. The build-service ApplicationSet generates Argo Applications that watch environment-specific paths in that GitOps repository.
+- Producer adapters and read-only collectors supply CDEvents and missing evidence.
+- Ingestion validates the CDEvents/profile contract and trusted producer identity.
+- Storage retains original events and builds a versioned relationship view.
+- A query API follows event-backed relationships the caller may read.
 
-Public promotion PR 15213 merged on November 2, 2026, changing the production source reference and image tag to 4f3863f7bc1c31c2b627716b75182453933e56b9. The ApplicationSet was still present when inspected on November 23. This proves published configuration and merged promotion history, not a currently running deployment. The build output and deployment use different image repositories; retain the release/copy and digest evidence before joining them. A source-SHA image tag does not select a PipelineRun or establish an immutable image digest.
+#### What producers actually send
 
-```text
-build-service source @ 4f3863f...
-  -> Tekton build results: source commit, image URL and digest
-  -> [release/copy and selected-build evidence still required]
-infra-deployments PR 15213
-  -> GitOps merge commit 07cd1db...
-  -> production overlay: source ref and image tag 4f3863f...
-  -> configured ApplicationSet -> generated Argo Application
-  -> [actual sync, workload UID and runtime image evidence still required]
+The [supplied talk](https://www.youtube.com/watch?v=JFSBQUZMIAE), published November 24, 2025, demonstrates Argo notification templates feeding CDviz, not native Argo CD CDEvents support. At roughly 7:45-10:45 it explains the webhook/template/receiver path; around 12:20 it discusses the proposal. Receiving events and its RBAC are future work in the closing questions.
+
+| Source inspected | Existing output | Mapping needed here |
+| --- | --- | --- |
+| Tekton Pipeline at `dff65f9f2609554fed00a6ad4cbd18c197e0ca2d` | The enabled `tekton-events-controller` sends HTTP CloudEvents in the `tektonv1` format to `config-events.sink`. The documented example includes an embedded PipelineRun or TaskRun. | Convert lifecycle meaning into CDEvents. A completed PipelineRun is not automatically a build or artifact-published event. |
+| Argo CD Notifications; proposal PR 24106 | Triggers are configured to render webhook templates. A template can construct a CDEvent or send Application JSON to a transformer. The proposal has not been merged. | Pin and validate the template/transformer; define the service subject and preserve Application/operation evidence. |
+| Existing conformant CDEvents producer | Full context, subject and optional customData sent using the CDEvents binding. | Validate and retain; do not reconstruct or silently rewrite accepted events. |
+
+CloudEvents defines transport metadata; CDEvents adds delivery-specific meaning and subjects. Argo Events is a separate project, not proof of native support in Argo CD. These are source snapshots, not a claim about the installed versions in an unavailable reference cluster.
+
+#### Tekton: native message to CDEvent
+
+The native message has CloudEvents headers and a resource body. This is an abbreviated, invented example following the documented shape:
+
+```http
+Content-Type: application/json
+ce-specversion: 1.0
+ce-id: tekton-delivery-1
+ce-source: /apis/tekton.dev/v1/namespaces/ci/pipelineruns/web-build-1
+ce-type: dev.tekton.event.pipelinerun.successful.v1
+ce-subject: web-build-1
+ce-time: 2026-11-18T19:00:00Z
 ```
 
-| Evidence | Source mapping for this workflow | Limit |
-| --- | --- | --- |
-| Build | `konflux-ci/build-service` at `4f3863f7bc1c31c2b627716b75182453933e56b9`, `.tekton/build-service-push.yaml`; Pipeline results `IMAGE_URL`, `IMAGE_DIGEST`, `CHAINS-GIT_URL`, `CHAINS-GIT_COMMIT` | Capture actual PipelineRun/TaskRun UIDs, results and outcome; the definition is not an execution receipt. |
-| Promotion | `redhat-appstudio/infra-deployments` at `d544ce36099dd5f34049fef8532766e1027fbb55`, `.tekton/build-service-prod-overlay-update.yaml` and `.tekton/tasks/promote-component.yaml`; PR 15213 merge `07cd1db2167484a9e2042050600e19c0d2366de9` | The script opens a PR with a generic body; it does not record a selected build run UID. |
-| Desired deployment | `components/build-service/production/base/kustomization.yaml`; ApplicationSet at `argo-cd-apps/base/member/infra-deployments/build-service/build-service.yaml` | Resolve the generated Application's effective destination and source path; the base ApplicationSet defaults to staging. Do not infer production routing from its name. |
+```json
+{
+  "pipelineRun": {
+    "metadata": {
+      "name": "web-build-1",
+      "namespace": "ci",
+      "uid": "11111111-1111-4111-8111-111111111111"
+    },
+    "spec": {"pipelineRef": {"name": "web-build"}},
+    "status": {
+      "completionTime": "2026-11-18T19:00:00Z",
+      "conditions": [{"type": "Succeeded", "status": "True"}]
+    }
+  }
+}
+```
+
+The adapter maps completion/outcome and retains the original producer reference. This proposed CDEvent is derived from that message, not an example of native Tekton output. The namespaced `customData.lineage` fields are our profile additions:
+
+```json
+{
+  "context": {
+    "specversion": "0.5.1",
+    "id": "normalized-tekton-1",
+    "source": "urn:lineage:tekton:build-cluster",
+    "type": "dev.cdevents.pipelinerun.finished.0.3.0",
+    "timestamp": "2026-11-18T19:00:00Z"
+  },
+  "subject": {
+    "id": "urn:k8s:build-cluster:pipelinerun:11111111-1111-4111-8111-111111111111",
+    "content": {"pipelineName": "web-build", "outcome": "success"}
+  },
+  "customData": {
+    "lineage": {
+      "producerEventId": "tekton-delivery-1",
+      "producerEventSource": "/apis/tekton.dev/v1/namespaces/ci/pipelineruns/web-build-1",
+      "clusterID": "build-cluster",
+      "namespaceUID": "33333333-3333-4333-8333-333333333333",
+      "runUID": "11111111-1111-4111-8111-111111111111"
+    }
+  }
+}
+```
+
+The namespace UID requires an authorized lookup; it is not inferred from the namespace name. The producer event ID and source are copied from the native CloudEvent headers.
+
+Capture checkout, declared image outputs and child TaskRun evidence separately, then link their events. Do not invent `build.finished` or `artifact.published` merely because a run succeeded. Results/API backfill supplies surviving records when push events are missed.
+
+#### Argo: notification to CDEvent
+
+Two existing routes are useful: a Notifications template emits CDEvents JSON directly, as in the talk; or an Application webhook goes through the CDviz `argocd_notifications` transformer. An abbreviated input to the second route looks like this:
+
+```json
+{
+  "timestamp": "2026-11-18T19:20:00Z",
+  "app": {
+    "metadata": {
+      "name": "web",
+      "namespace": "argocd",
+      "uid": "44444444-4444-4444-8444-444444444444"
+    },
+    "spec": {"destination": {"namespace": "prod", "name": "destination"}},
+    "status": {
+      "health": {"status": "Healthy"},
+      "operationState": {
+        "phase": "Succeeded",
+        "finishedAt": "2026-11-18T19:20:00Z",
+        "syncResult": {"revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+      }
+    }
+  }
+}
+```
+
+A configured successful-deployment mapping can report the Application-level claim below. Its artifact is GitOps configuration, not proof of a running OCI image. A null workload/selected-run identity remains unknown:
+
+```json
+{
+  "context": {
+    "specversion": "0.5.1",
+    "id": "normalized-argocd-1",
+    "source": "urn:lineage:argocd:control-cluster",
+    "type": "dev.cdevents.service.deployed.0.3.0",
+    "timestamp": "2026-11-18T19:20:00Z"
+  },
+  "subject": {
+    "id": "urn:argocd:control-cluster:application:44444444-4444-4444-8444-444444444444",
+    "content": {
+      "environment": {"id": "destination/prod"},
+      "artifactId": "pkg:git/example/web-config@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "customData": {
+    "lineage": {
+      "applicationUID": "44444444-4444-4444-8444-444444444444",
+      "gitopsRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "evidenceStatus": "application-sync-observed",
+      "workloadUID": null,
+      "selectedRunUID": null
+    }
+  }
+}
+```
+
+This is a proposed, corrected example, not output verified from a running Argo installation. Bind `environment.id` to registered cluster/namespace identities before using it for lineage. Bare Healthy status, current image summaries or a Git revision cannot fill missing apply, Pod-image or build-selection links.
+
+#### Collection, validation and storage
+
+```mermaid
+sequenceDiagram
+  participant T as Tekton events controller
+  participant A as Argo Notifications
+  participant I as CDEvents receiver/adapters
+  participant E as Read-only evidence collectors
+  participant P as Retained CDEvents and query view
+  T->>I: Native CloudEvent + run JSON
+  A->>I: Templated CDEvent or Application webhook
+  I->>I: Authenticate producer, map if needed, validate
+  E->>I: Linked workload/promotion/image observation events
+  I->>P: Commit event bytes, evidence references and known links
+  P-->>I: Durable commit
+  I-->>T: Acknowledge delivery
+  I-->>A: Acknowledge delivery
+  Note over I,E: Advance each API watch checkpoint only after its own commit
+```
+
+Receive HTTP using the CDEvents CloudEvents binding. In binary mode `ce-specversion` is `1.0`, `Content-Type` is `application/json`, and the full CDEvent is the body. Headers `ce-id`, `ce-source`, `ce-type`, `ce-subject` and `ce-time` must agree with its context/subject. Body `context.specversion` is independently `0.5.1`; event-type versions here are `0.3.0`.
+
+Authenticate the configured producer and derive tenant/cluster scope from trusted configuration. Validate the source envelope, declared event schema and approved lineage profile. Never fetch arbitrary producer-supplied schema URLs. Retain accepted original bytes where policy allows; give transformed events their own stable identity and a traceable source reference. Do not relabel a 0.4/0.5 message as 0.5.1.
+
+Reuse CDviz receiver/transformer plumbing where it fits, rather than building another generic webhook stack. Its inspected Argo transformer emits 0.5.0, takes the first multi-source input and can infer deployment from health alone. The talk's demo also mixes `context.version` and older event types with incorrect CloudEvents version/type headers. Neither mapping establishes this ADR's contract unchanged. Pin, adapt and test mappings before adoption; receiver reuse does not settle storage, authorization or operator ownership.
+
+The lineage-specific Go workers list/watch allowed APIs for missing UIDs, ownership, container imageIDs and operation evidence, and fetch approved promotion/OCI records. They emit versioned observation events whose supporting fields remain traceable. Standard CDEvents types are used only where their meaning fits; additional observation types/profile schemas require explicit definition and review. Queries derive relationships from retained events, not from uncited database joins.
+
+A Kubernetes collector would emit an observation like the one below, rather than only adding database rows. This illustrative custom type still needs its own reviewed profile schema. It records an observed Pod/owner/image relationship; it does not claim which build was selected or that the two image digests have been resolved:
+
+```json
+{
+  "context": {
+    "specversion": "0.5.1",
+    "id": "workload-observation-1",
+    "source": "urn:lineage:kubernetes:destination",
+    "type": "dev.cdeventsx.lineage-workload.observed.0.1.0",
+    "timestamp": "2026-11-18T19:20:30Z"
+  },
+  "subject": {
+    "id": "urn:k8s:destination:pod:55555555-5555-4555-8555-555555555555",
+    "content": {
+      "kind": "Pod",
+      "namespaceUID": "77777777-7777-4777-8777-777777777777",
+      "uid": "55555555-5555-4555-8555-555555555555",
+      "controllerOwner": {
+        "kind": "ReplicaSet",
+        "uid": "66666666-6666-4666-8666-666666666666"
+      },
+      "containers": [{
+        "name": "web",
+        "requestedImage": "quay.io/example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "imageID": "containerd://sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "running"
+      }]
+    }
+  },
+  "customData": {
+    "lineage": {
+      "clusterID": "destination",
+      "resourceVersion": "12345",
+      "imageResolution": "unresolved"
+    }
+  }
+}
+```
+
+Push delivery can be duplicated, out of order or lost across outages. Establish stable producer/derived-event identity and deduplication in the prototype. Acknowledge an ingested event only after durable commit; acknowledge later enrichment separately, without changing earlier event bytes. Unsupported mappings, rejected input, missed watches and unavailable evidence must remain visible.
 
 #### Capture-to-query process
 
-| Step | Input and action | Retained output or failure |
-| --- | --- | --- |
-| 1. Capture | List/watch the scoped Tekton and Argo resources. Read the workload APIs and retained Results records as needed. Save the required OCI descriptors. | Save the UID/resourceVersion and the fields behind each link. Record when each watch started and its last saved position. Relisting after watch expiry only recovers resources that still exist. |
-| 2. Normalize | Apply the configured checkout/output mappings. Keep the relationship type with each link. Validate events against the pinned schemas and profile. | Leave absent fields unknown. If no valid event can be formed, keep the allowed source fields separately and record why normalization stopped. |
-| 3. Persist | Save source evidence and original event bytes in the same transaction as the JSONB view and currently known links. Only then acknowledge delivery or advance the capture checkpoint. | Keep the first receipt time for an identical retry. Reject conflicting bytes under an existing event ID; corrections need a new ID. |
-| 4. Resolve/query | Start with a live workload UID or a previously saved UID. Follow only links the caller may read, with row/depth limits and cycle detection. | Show the running image per container. Keep candidate builds when promotion evidence is missing. Include the fields supporting each result and mark links that could not be made. |
-| 5. Replay | Filter by when the event happened and by when the service learned about it. Apply these cutoffs to resolved links too. | Use only information available at the requested cutoff. A later resolution must not change an earlier answer. Replay needs the required evidence and resolution versions to remain stored; expired records leave gaps. |
-
-These API reads happen at different times. Record when collection started and where it was interrupted. A backfill can use surviving resources or archives; it cannot recreate a Pod imageID or owner UID that was never saved. Keep the required history locally before upstream records expire.
-
-#### Argo CD adapter
-
-Implement the adapter as read-only Go list/watch collectors for Applications and, when available, ApplicationSets in the configured Argo namespaces, plus Deployments, ReplicaSets and Pods in approved destination namespaces. The Argo control cluster can differ from the workload cluster; register both identities and resolve Application destination names or servers through trusted configuration. Save each object's UID, resourceVersion and observation time before advancing that watch's checkpoint. Generated Applications supply per-destination identity and sync status; an ApplicationSet template alone is desired configuration.
-
-Read tracking settings from approved configuration, including the tracking method, instance label key and installation ID. Check a tracking annotation against the resource's own group, kind, namespace and name; do not accept copied annotations as management proof. Label-only tracking can collide and must remain ambiguous when it cannot identify one Application. Retain the observed Application and workload UIDs separately. Tracking links mean Argo management, not Kubernetes ownership or proof of a particular sync.
-
-| Input | Fields to retain in allowlisted source evidence |
+| Step | Action and retained result |
 | --- | --- |
-| Application identity and destination | `metadata.uid`, `metadata.resourceVersion`, namespace UID; `spec.destination.name`, `server`, `namespace`; trusted Argo installation and destination cluster IDs |
-| Effective render inputs | `spec.source` or `spec.sources`; approved path, chart, Kustomize, Helm and plugin inputs; operation source overrides; redact sensitive values |
-| Sync execution | `status.operationState.phase`, `startedAt`, `finishedAt`; `operation.sync.dryRun`; `syncResult.revision`/`revisions`, `source`/`sources` and `resources` |
-| Resource sync results | `group`, `version`, `kind`, `namespace`, `name`, `status`, `hookType`, `hookPhase`, `syncPhase`, `images`; no UID field in the pinned Argo type |
-| Workload identity and rollout | Deployment UID/generation/template; ReplicaSet and Pod controller ownerReference UIDs; per-container requested image and status `imageID`, state and observation time |
-| Tracking configuration | Approved `application.resourceTrackingMethod`, `application.instanceLabelKey`, `installationID`; resource tracking/installation annotations or configured label |
+| Capture | Save registered cluster IDs, namespace/object UIDs, resourceVersions, observation times and allowed supporting fields. Record each watch's start and last saved position. |
+| Normalize | Apply explicit producer mappings and validate the pinned event/profile schemas. Missing fields stay unknown. If normalization fails, retain allowed source fields with the failure reason. |
+| Persist | Commit original bytes, the JSONB view and known links together before acknowledging delivery or advancing a checkpoint. Identical retries keep the first receipt time; conflicting event IDs require rejection or a new correction ID. |
+| Query | Start from a live or saved workload UID. Follow authorized links with row/depth limits and cycle detection. Return each container's image, evidence, candidate builds and gaps. |
+| Replay | Filter by event time and when evidence became known, including link resolution. Later discoveries must not rewrite earlier answers. Expired evidence leaves gaps. |
 
-Capture operationState with its phase, timestamps, original sync request and syncResult before a later operation overwrites it. Keep resolved revisions paired with syncResult source definitions, including multi-source indexes and render overrides. Per-resource results identify group, kind, namespace and name but do not contain a workload UID. A GET after sync, Healthy/Synced status or a matching current template cannot by itself prove which UID and template that operation applied. Without retained apply evidence binding the operation to that identity and template, return candidate GitOps revisions. Establishing this binding on the supported Argo version is an explicit prototype gate; do not invent a standard Argo field for it.
+API reads are not one snapshot. Relisting after watch expiry recovers surviving resources, not deleted Pod imageIDs or owner UIDs that were never captured.
 
-A query starts with the authorized destination cluster, namespace and Deployment UID. Follow controller ownerReference UIDs through ReplicaSets to each Pod, then return requested images and raw runtime imageIDs per container. Join declared build outputs only through verified digest relationships and retained promotion evidence. The current promotion script's generic PR body does not select a build run UID, so a unique deployment-causing run is not established by that PR alone. Save both the application source commit and the GitOps merge commit, and preserve missing links and multiple candidate builds in the response.
+#### Reference workflows
 
-| Prototype step | Required output |
+The selected current reference uses [Kargo](https://docs.kargo.io/user-guide/core-concepts/) ring promotion and Konflux Operator, a controller that creates other resources. Infrastructure revision `c05ae304f2306a99c91f10d5a20a86ebcdfe1795` pins operator source/image tag `2c522a51296f01b4cf32a4540386ae0a253bb3fb` for ring 0. This establishes desired configuration only; actual exports and live access are unavailable.
+
+```mermaid
+flowchart TB
+  K["Kargo promotion / immutable GitOps revision"] --> A["Generated Argo Application<br/>destination + source + sync operation"]
+  A --> C["Resource actually applied by Argo<br/>Konflux UID + selected operator artifact"]
+  C --> B["Operator creates KonfluxBuildService UID"]
+  B --> D["Operator applies build-service Deployment UID"]
+  D --> R["Controller ownerReference<br/>ReplicaSet UID"]
+  R --> P["Controller ownerReference<br/>Pod UID / container imageID"]
+  P -. "Still require proof" .-> E["Selected build + immutable image<br/>copy/promotion records + source commit"]
+```
+
+Verify actual UIDs and the running operator artifact. Argo applies the parent resource; it does not directly apply the generated Deployment. Reading these reference-specific owner resources does not make Konflux a requirement for the generic integration.
+
+The older direct-deployment path below is historical; its overlay/promotion paths are absent from the inspected current configuration. The build and deployment use different image repositories. Dashed edges identify execution evidence that published configuration does not supply.
+
+```mermaid
+flowchart TB
+  S["build-service source: 4f3863f..."] --> B["Tekton build definition<br/>IMAGE_URL / IMAGE_DIGEST<br/>CHAINS-GIT_URL / CHAINS-GIT_COMMIT"]
+  B -. "Copy/release and selected-run receipts missing" .-> P["PR 15213 merged: 2026-11-02"]
+  P --> G["GitOps merge: 07cd1db..."]
+  G --> O["Production overlay<br/>source ref + image tag: 4f3863f..."]
+  O --> A["Configured ApplicationSet<br/>present when inspected: 2026-11-23"]
+  A --> U["Generated Application<br/>verify effective path and destination"]
+  U -. "Actual sync and workload capture missing" .-> W["Workload UID / runtime image"]
+```
+
+The base historical ApplicationSet defaults to staging; its name alone cannot establish production routing. A source-SHA tag proves neither an immutable image digest nor which PipelineRun was selected.
+
+#### Consumer query interface
+
+Propose a read-only HTTP API returning a versioned graph. CLI and Console clients can share it; neither UI is committed by this ADR. Tenant identity comes from the authenticated caller, not a request parameter.
+
+This illustrative endpoint is not implemented or supported:
+
+```text
+POST /v1alpha1/lineage:query
+{
+  "root": {
+    "clusterID": "registered-destination",
+    "namespaceUID": "namespace-uid",
+    "kind": "Deployment",
+    "uid": "deployment-uid"
+  },
+  "eventCutoff": "2026-11-18T19:20:00Z",
+  "knowledgeCutoff": "2026-11-18T19:21:00Z"
+}
+```
+
+Return `schemaVersion`, effective cutoffs, typed nodes/edges, per-container image observations, evidence references, candidate builds and gaps. For example, a user selects a workload and sees its image plus two matching PipelineRuns, with the selected run marked unknown. Distinguish unavailable capture from no match. Report truncation and bind continuation tokens to the authorized query; clients must show partial results as partial.
+
+#### Proposed delivery stages
+
+These milestones need stakeholder agreement. They do not remove the current spike's placement comparison or replay-fixture requirements.
+
+| Stage | Deliverable and gate |
 | --- | --- |
-| Capture the chosen workflow | Sanitized actual PipelineRun/TaskRun, promotion PR/commit, generated Application, sync and workload exports; version and capture boundaries recorded. Public source files alone leave execution links unresolved. |
-| Normalize and query | Versioned CDEvents profile plus saved evidence; typed management, ownership, image and promotion links; partial answers for missing apply/build-selection evidence. |
-| Compare placements | Feed the same captured cases and expected partial/complete answers to both the Results-extension and separate PostgreSQL prototypes. |
+| 1. Validate resolution paths | Use a local read-only probe against approved live APIs/exports and Results. Check reference-workflow answers and gaps before committing to a supported CLI or durable history. |
+| 2. Retain observed state | After placement approval, add scoped collectors, validated ingestion and the query interface. Prove byte retention, identity, checkpoints and authorization. |
+| 3. Historical replay and operations | Add versioned link resolution and both time cutoffs. Demonstrate deletion/expiry, migration/rollback and backup/restore before support or capacity claims. |
+
+#### Argo adapter and evidence
+
+Argo and workload clusters may differ. Register both identities and resolve destination names/servers through trusted configuration. Generated Applications provide actual destinations; an ApplicationSet template alone is desired configuration.
+
+| Input | Fields and checks |
+| --- | --- |
+| Application identity/destination | UID, resourceVersion, namespace UID; `spec.destination.name`, `server`, `namespace`; trusted installation and cluster IDs. |
+| Effective rendering | `spec.source`/`spec.sources`, resolved revisions paired with source indexes, approved path/chart/Helm/Kustomize/plugin inputs and operation overrides. Redact sensitive values. |
+| Sync execution | Original sync request, `operation.sync.dryRun`, operationState phase/timestamps and syncResult revisions, sources and resource results. Capture before a later operation overwrites them. |
+| Per-resource results | Group/version/kind/namespace/name, status, hook/sync phases and images. The pinned Argo type does not contain a workload UID here. |
+| Workload identity | Deployment UID/generation/template; ReplicaSet/Pod controller ownerReference UIDs; each container's requested image, raw imageID, state and observation time. |
+| Tracking | Approved tracking method, instance label key and installation ID. Match annotations to the resource's own identity; copied annotations are not management proof. |
+
+Tracking establishes Argo management, not Kubernetes ownership or proof of a specific sync. Label-only collisions stay ambiguous. A GET after sync, matching template or Healthy/Synced status cannot establish which UID/template an earlier operation applied. Retain evidence binding that operation to the actual object; otherwise return candidate GitOps revisions. Demonstrating this binding on supported Argo versions remains a prototype gate.
+
+| Relationship | Evidence needed |
+| --- | --- |
+| Pod to workload | Registered cluster, namespace UID and container identity; controller ownerReference UIDs through ReplicaSet to Deployment. Names/selectors cannot distinguish recreation. |
+| Image to build | Repository-qualified digest, PipelineRun/child TaskRun UIDs, declared outputs and outcomes. Equal content does not select a run or identify the serving registry. |
+| Build to source | Configured checkout mapping with repository and resolved full commit. Resolver refSource can identify the Pipeline/Task definition instead of application code; retain multiple inputs separately. |
+| Promotion to deployment | A selected run/artifact tied to an immutable GitOps commit or override change, then retained Argo apply evidence for the workload UID/template. |
+
+Map `IMAGE_URL`, `IMAGE_DIGEST` and checkout outputs explicitly; Chains-oriented names alone do not prove signed provenance. Prefer supported structured artifact evidence once its contract is validated. TEPs 0192/0193 remain proposals, so the integration cannot require their proposed API or reinterpret older observations.
 
 #### Worked trace after pruning
 
-```text
-source repository S @ full commit A
-  -> PipelineRun UID R, declared artifact repository/image @ digest D
-  -> promotion evidence selects R/D for GitOps repository G @ commit B
-  -> Argo Application UID U, captured apply evidence for Deployment UID W
-  -> ReplicaSet UID X -> Pod UID O / container web
-     requested image D; raw imageID I; resolved platform manifest M
-     retained OCI descriptor path D -> M when D is an image index
+This illustrates a complete trace assuming all supporting records are retained:
+
+```mermaid
+flowchart TB
+  S["Application source repository S<br/>full commit A"] --> R["PipelineRun UID R<br/>child TaskRun evidence + outcome"]
+  R --> I["Declared image repository<br/>OCI index digest D"]
+  I --> E["Promotion record selects R and D"]
+  E --> G["GitOps repository G<br/>immutable commit B"]
+  G --> A["Argo Application UID U<br/>saved operation + render inputs"]
+  A -->|"Saved apply evidence"| W["Deployment UID W<br/>applied generation + template"]
+  W --> X["ReplicaSet UID X"]
+  X --> P["Pod UID O / container web<br/>requested image D + raw imageID I"]
+  I -->|"Verified descriptor path + platform"| M["Platform manifest digest M"]
+  M -. "Verified runtime interpretation" .-> P
 ```
 
-After R is pruned, a query for W follows its current Pods and can still return A and R from the saved trace, while those links still match the Pods. Keep GitOps commit B separate from application source A. Missing promotion records leave candidate builds. A missing OCI descriptor path leaves the image relationship unresolved.
-
-If X and O are later deleted, query saved O at its observation time using the archived UID chain. A current query follows the current Pod set; it must not reuse O's old image as the current answer.
-
-#### Identities and evidence
-
-| Relationship | Required evidence and limit |
-| --- | --- |
-| Pod/container to workload | Keep the registered cluster ID with the namespace UID, Pod UID and container name. Verify that the Pod controller ownerReference UID matches the ReplicaSet UID, then match its controller reference to the Deployment UID. Save the requested and reported image references with the imageID. Record the container state and observation time. Names or selectors alone cannot identify the same object after recreation. |
-| Workload to Argo Application | Save the Application UID and its Argo installation/tracking settings. Bind the tracked resource to the observed workload UID; names alone cannot distinguish a recreated object. Argo tracking records management, not Kubernetes ownership. |
-| GitOps revision to workload | Keep resolved revisions matched to their sources and render inputs. Save operation phase and the dry-run flag with per-resource results. Bind these to the observed workload UID/generation/template. Healthy/Synced or compared revision alone cannot attribute an old Pod to a commit; a missing binding leaves candidate revisions. |
-| Image to build | Keep the repository-qualified algorithm/digest with each PipelineRun UID. Save the child TaskRun evidence by UID as well. Save declared outputs and run outcomes. More than one run can produce the same content. Equal digests do not select the run that caused deployment or show which registry served the image. |
-| Build to application source | Use the configured checkout/input mapping to save the repository and resolved full commit. Resolver refSource identifies the Pipeline/Task definition, which may differ from the application checkout. Keep each input when there is more than one. |
-| Promotion to GitOps change | Save the record naming the selected run and artifact, tied to the immutable GitOps commit or override change. A matching name or image alone cannot show which run was selected. |
-
-Keep imageID exactly as reported by the runtime. It may not be a repository-qualified manifest digest. When a build publishes an OCI index but a Pod runs a platform manifest, save the verified descriptor path between them. Without it, leave that match unresolved. Report each container separately, including sidecars and Pods from different rollouts.
-
-Argo status.sync.revision records a comparison. To tie it to a running Pod, save the applied workload UID/template with the operation results from that time. Successful history and tracking metadata alone do not supply that binding. For multi-source Applications, keep revisions matched to their source indexes and save render overrides. If the binding is missing, return candidate revisions.
+After R is pruned, saved evidence can still return source A and run R for matching Pods. After X/O disappear, query saved O at its observation time; do not show its old image as a current Pod. Keep source commit A separate from GitOps commit B. Preserve raw imageID: unsupported formats or missing OCI descriptors leave the image match unresolved. Report sidecars, replicas and different rollouts separately.
 
 #### Event profile and relationship language
 
-Use customData for scoped resource references and the fields used to make each link. Include the actual checkout/build outputs and the GitOps inputs. Store per-container observations with pointers to the saved supporting values. schemaUri identifies the stricter profile schema. Map the producer's fields explicitly; a familiar parameter name does not prove which source was checked out or which image was built.
+Use CDEvents' envelope and a stricter profile identified by `schemaUri`. Put scoped resource references, producer inputs/outputs, GitOps values and per-container supporting fields in customData. Use JSON Pointers to identify evidence fields.
 
 ```text
 CDEvent {
@@ -169,15 +407,11 @@ CDEvent {
 }
 ```
 
-Register each cluster under a stable administrator-assigned ID, independent of its API address. A replacement cluster gets a new ID. Bind namespaces to tenants using trusted configuration and the namespace UID. Keep event IDs stable across retries. IDs must be unique across producers within a tenant so unqualified link targets have one answer. Reject collisions and leave missing targets unresolved.
+Use stable administrator-assigned cluster IDs and namespace UIDs bound to tenants by trusted configuration. Replacement clusters/namespaces get distinct identities. Event IDs remain stable on retry and unique across producers within a tenant; reject collisions and keep missing link targets unresolved.
 
-CDEvents links reference event context IDs. PATH.from records progression from the preceding event to the containing event. In this profile, RELATION/TRIGGER targets the event that caused the current event. RELATION/ARTIFACT points from an execution/deployment event to an artifact event. Keep Kubernetes ownership and Argo management as separately typed evidence. chainId groups events; it does not establish causality or prove the chain is complete. Evidence record IDs and Kubernetes UIDs are not context-link targets.
+CDEvents links target event context IDs, not Kubernetes UIDs or evidence-record IDs. PATH.from describes progression from the preceding event. This profile uses RELATION/TRIGGER for the causing event and RELATION/ARTIFACT for an artifact event. Keep Kubernetes ownership and Argo management as separately typed evidence. chainId groups events; it does not prove causality or completeness.
 
-Pin envelope validation separately from the event types and lineage profile. Use context.specversion 0.5.1 from the released fixtures. Event-type versions are separate. The pinned spec still contains older specversion prose; resolve that mismatch in conformance checks before production use.
-
-> RFC 3339 defines the timestamp format for query cutoffs. It does not synchronize clocks or establish causality.
-
-> RFC 6901 defines JSON Pointers. Use them to identify the saved field behind a relationship.
+Pin envelope, event-type and profile versions separately. Released fixtures use context.specversion 0.5.1; resolve the pinned specification's older specversion prose in conformance checks. RFC 3339 formats timestamps but does not synchronize clocks or prove causality; RFC 6901 defines the evidence pointers.
 
 #### PostgreSQL storage
 
@@ -188,95 +422,92 @@ links(tenant, from_source, from_id, target_id, target_source?,
       type, kind, known_at timestamptz)
 ```
 
-Key events by tenant/source/id, with IDs unique across producers within a tenant. Keep accepted event bytes in BYTEA and a queryable copy in JSONB. Saved source evidence needs its own storage alongside these event/link tables. Keep unresolved targets and record when a link was resolved or expired. Filter known_at by the query's knowledge cutoff so a later resolution cannot change an earlier answer. Use the source timestamp when known; otherwise label the collector's observation time. Deleted evidence leaves the query incomplete.
+Key events by tenant/source/id, with IDs also unique across producers in a tenant. Preserve original bytes in BYTEA and a JSONB copy for queries; retain supporting source evidence alongside them. Record unresolved links and version their resolution/expiry. Filter known_at by the knowledge cutoff so later resolution cannot change earlier answers. Label collector observation time when source time is unavailable.
 
-Use B-tree indexes for event identities and link endpoints. Add indexes for the time filters. Use GIN where JSONB filtering needs it, and limit recursive queries. No PostgreSQL extension is required. Optional pg_stat_statements needs preloading to measure queries. Measure query time and stored data size in the prototypes, then test how long a restore takes.
+Use B-tree indexes for identities, link endpoints and time filters; GIN where JSONB queries need it. Bound recursive queries. No graph extension is required; optional pg_stat_statements needs preloading. Measure query time, storage size and restore duration rather than assuming capacity.
 
 ## Considered Options
 
-### Placement
-
-| Option | Pros | Cons and reason |
+| Placement | Benefits | Costs and limits |
 | --- | --- | --- |
-| Separate PostgreSQL projection (preferred) | Deployment history gets its own retention policy. Save evidence byte-for-byte and change the query rules without changing the CI archive. | Adds a service/database to operate, including migrations. Collection can lag, and some CI identity indexes are duplicated. Keeps deployment history separate from CI pruning. |
-| Extend Tekton Results | Reuse the archive APIs and namespace authorization. Generic JSON Records can carry the extra data. | Still needs Argo/runtime collection and history queries, with a CD retention policy. Direct JSONB storage loses original serialization. Compare encoded original bytes or durable external pointers under the deployed API-size and parent-retention limits, using the same fixtures. |
-| Live API query / do nothing | No new history service or database. | Can only query records that remain available. It cannot reconstruct required details that were never captured before deletion. |
+| Separate PostgreSQL service, preferred | Independent deployment retention; original-byte evidence; atomic event/link writes; query changes independent of CI archives. | Another service/database, migrations and support ownership. Capture can lag; some CI identity indexes are duplicated. |
+| Extend Tekton Results | Reuse archive APIs, namespace authorization and generic Records. | Still needs Argo/runtime collectors, historical queries and CD retention. Compare encoded original bytes or durable pointers under actual API-size and parent-retention limits. |
+| Live APIs / do nothing | No history service or database. | Only surviving records remain queryable; missing historical evidence cannot be reconstructed. |
 
-### Storage backend
-
-| Option | Pros | Cons and reason |
+| Backend | Benefits | Costs and limits |
 | --- | --- | --- |
-| PostgreSQL (chosen) | Save events and links transactionally. Query JSONB alongside the original BYTEA data, using row security and recursive SQL without a graph extension. | Needs versioned migrations and tested backup/restore procedures. Set traversal limits from query measurements. |
-| SQLite | Small local setup; already used by the offline PoC. | The PoC uses one connection. Shared multi-tenant operation and HA have not been tested, nor has recovery. Keep it for local experiments. |
-| Graph database, e.g. Neo4j | Represents relationships directly and provides path queries. | Adds another backend to operate, with its own permissions and retention setup. Compare it with PostgreSQL before choosing it for query performance. |
+| PostgreSQL, proposed | Transactions, JSONB alongside BYTEA, row security and recursive SQL without a graph extension. | Versioned migrations, recovery procedures and measured traversal limits. |
+| SQLite | Small local setup used in the offline PoC. | Single-connection PoC does not establish shared tenant isolation, HA or recovery. |
+| Graph database | Native relationship/path queries. | Another operating and permission model; no demonstrated query advantage over PostgreSQL here. |
+
+The preference follows retention and transaction needs, not a measured performance win. Compare the same fixtures and authorization/operating responsibilities before deciding placement.
 
 ## Consequences
 
-An operator can follow a captured container image back to candidate builds after the original runs are deleted. The separate service keeps deployment history for as long as that installation needs, while referring to CI records in Results.
-
-The service adds another component to run. Its view can lag behind the source APIs, and missed captures leave holes in the history. Adapters must be updated when source fields or event schemas change. An unsigned claim cannot authenticate a build. Missing promotion receipts or unsupported runtime IDs can prevent a complete trace, as can expired evidence.
+Captured history can outlive CI resources. The service adds operational work and may lag source APIs. Missed capture, absent promotion receipts, unsigned claims and expired evidence can prevent a complete trace. Adapters need updates when source fields or schemas change.
 
 ## Dependencies
 
-Check the profile against the deployed versions of Tekton and Argo CD, including the Kubernetes fields they report. Check Results compatibility and the PostgreSQL version too. TEPs 0192 and 0193 propose artifact metadata and OCI storage. They are possible future inputs, not prerequisites for this ADR.
+Validate deployed Tekton, Argo, Kubernetes, Results and PostgreSQL versions against the profile. Artifact metadata/storage proposals may supply future evidence; they are not deployment prerequisites.
 
 ## Security & Compliance
 
-Give collectors scoped read access to the source APIs. They do not need Secret access or deployment write permissions. Accept only approved evidence fields. Authenticate ingestion and obtain tenant/cluster identity from trusted configuration. Authorize each referenced namespace, including saved identities for namespaces that have since been deleted or recreated.
+Collectors get scoped read access, no Secret API access or deployment writes. If tracking settings come from argocd-cm, grant get only on that named ConfigMap. Authenticate ingestion, derive tenant/cluster identity from trusted configuration and authorize every referenced namespace, including saved identities after deletion/recreation.
 
-Grant collectors get/list/watch only for the configured Argo and workload resources in approved namespaces. If tracking settings are read from argocd-cm, grant get on that named ConfigMap, not broad access to ConfigMaps or Secrets. Git hosting and registry adapters use separate read-only identities; allowlist source repositories and destinations before fetching evidence. Do not reuse Argo repository or cluster Secrets. Exclude credential-bearing URLs and sensitive render values from retained fields, and enforce the existing tenant authorization on the resulting links.
+Git and registry fetchers use separate read-only identities. The registry adapter reads descriptors directly using deployment-managed pull-only credentials, such as a mounted file; rotation must not capture credentials or require Secret API access. Restrict repositories, destinations and redirects before attaching credentials. Verify content against the requested digest. Missing credentials, unavailable descriptors or unsupported media types leave explicit gaps.
 
-Apply tenant-scoped row security to events and links, including their saved evidence. The service's database roles must not own the tables. They must also lack SUPERUSER and BYPASSRLS. A shared digest must not reveal another tenant's builds. Historical queries use the caller's current permissions.
-
-A CDEvent or API status field alone does not prove who built an image. Keep original signed bytes if verification needs them and policy permits storing them. A redacted or reserialized copy cannot replace those bytes. If they cannot be kept, report verification as unavailable.
+Apply tenant row security to evidence, events and links. Runtime database roles must not own tables or have SUPERUSER/BYPASSRLS. A shared digest must not reveal another tenant's builds; historical queries use current caller permissions. Exclude credential-bearing URLs and sensitive render values. Retain original signed bytes only when policy permits; redacted/reserialized copies cannot replace them for verification.
 
 ## Compatibility & Migration
 
-Make collection opt-in. Backfill only records that are still available. Existing pipelines keep working; a complete trace needs configured checkout/output mappings and may need extra producer results. Roll back by stopping collection and query access, without changing Tekton or Argo reconciliation. Keep the database for inspection and version its schema migrations. Restore procedures must handle those schema versions.
+Collection is opt-in. Backfill surviving resources/archives only; existing pipelines keep working. Complete traces may need configured producer results. Version schema migrations and restores. Rollback stops collection/query access without changing Tekton or Argo reconciliation; retain the database for inspection.
 
 ## Operational Readiness
 
-The Pipelines integration team could maintain the collectors and query service, including the event profile and schema. The installation owner would operate PostgreSQL and set data retention. Confirm who handles backups and recovery before accepting the design. Watch capture lag and failed validation. Track unresolved links alongside query limits, and test restores. Coordinate retention with the registry and Results so required records remain available.
+Collector/query ownership, database operations and retention need agreement. The Pipelines integration team and installation owner are proposed participants, not committed staffing. Name backup/recovery owners before acceptance. Monitor capture lag, validation failures, unresolved links and query limits; test recovery and coordinate Results/registry retention.
 
-Kubernetes keeps a limited number of old ReplicaSets. Argo CD has its own history limit, and Results has a separate retention policy. The Results watcher can allow requested deletion when its finalizer storage deadline expires, even if storage was not confirmed. Copy the needed details before those records disappear. Mark the query incomplete when required records have expired.
+Capture before upstream expiry. Kubernetes rollout history, Argo operations and Results records have separate limits. Results' watcher may allow requested deletion after its finalizer storage deadline even without confirmed storage; the service cannot treat that finalizer as a history guarantee.
 
 ## Testability
 
-| Scenario | Required result |
+| Case | Required result |
 | --- | --- |
-| Capture runs/pods/replica sets, prune then query | The saved UID chain still answers the historical query without those live objects. |
-| Start collection with no saved state, then test watch expiry. Also cover an outage while records are being pruned. | Show where capture stopped or history is unavailable. Do not invent the missing records. |
-| Use the same name with a new UID or leave build/promotion evidence ambiguous. | Keep the UID histories separate. Return candidate builds when promotion evidence is missing. |
-| Test multiple containers/replicas. Test multi-source Argo and OCI index/platform differences. | Keep each container observation and match revisions to source indexes. Require a verified OCI descriptor path or leave the image match unresolved/unsupported. |
-| Konflux source-SHA tag, image copied between repositories, or two successful builds with the same digest | Require immutable image/descriptor and release/copy evidence. PR 15213 alone must not select a build run UID or registry origin. |
-| Argo main advances while old Pods run; dry-run, failed or partial sync; operationState overwritten; workload recreated; copied tracking annotation | Preserve operation/source and UID histories. Only bind covered resources with retained apply evidence; expose missing bindings instead of attributing the current revision to old Pods. |
-| Duplicate or conflicting IDs, out-of-order links, cycles and resolution in later periods | Identical retries change nothing. Reject conflicts. Limit traversal and keep late resolution out of earlier replay results. |
-| Test tenant isolation. Check queries after retention expiry and after a backup restore. | Hide unauthorized records. Mark expired evidence as missing; restored queries reproduce answers for the period whose evidence and resolution history remain stored. |
+| Pruned runs/Pods/ReplicaSets; same-name new UID | Retained UID chains answer historical queries; replacements stay separate. |
+| Cold start, expired watch, outage during pruning | Record capture boundaries and missing history, never invented observations. |
+| Multiple builds, missing promotion/copy/apply evidence | Return candidates or gaps, never a guessed selected run/revision or registry origin. |
+| Multi-container/replica/rollout; multi-source Argo; index/platform mismatch | Preserve each container/source association and require verified descriptor paths. |
+| Failed/partial/dry-run sync, overwritten operation, copied tracking annotation | Only bind resources covered by saved apply evidence. |
+| Duplicate/conflicting IDs, out-of-order links, cycles, late resolution | Stable retries, rejected conflicts, bounded traversal and no changes to earlier replay answers. |
+| Tenant isolation, expired evidence, restored backup | Hide unauthorized records, mark expiry and reproduce answers for retained evidence/resolution history. |
 
 ## PoCs
 
-The public capture PoC reads build and deployment details. The SQLite PoC replays synthetic history. Neither implements this CDEvents profile or validates PostgreSQL. They also do not establish authenticated provenance for the captured workloads or resolve every runtime imageID format.
+Historical public capture and SQLite PoCs demonstrate collection or synthetic replay, not this profile, PostgreSQL or authenticated provenance. Isolated synthetic Results/PostgreSQL checks are narrower than validation of the actual reference deployment.
 
 ## Acceptance Criteria
 
-| Gate | Required evidence and stage |
+| Gate | Required evidence |
 | --- | --- |
-| Contract and reviewer agreement | Agree on cluster/tenant identity with security reviewers. Pipeline/Results and Argo reviewers must check the producer mappings and promotion evidence. Confirm the profile validation rules and unsupported cases. Name the reviewers and implementation owners. |
-| Placement comparison | Run the same focused fixtures against a Results-extension prototype and the separate PostgreSQL service before ADR acceptance. Compare API/storage changes and authorization. Record the retention settings and who operates each option. |
-| Argo reference workflow | Use the Konflux build-service exports for both placements. Argo reviewers must validate effective Application routing, tracking settings and the operation-to-workload UID/template binding. Missing live exports, release/copy records or selected-run receipts remain explicit gaps. |
-| Correctness | Before calling the implementation supported, show the worked trace after deletion and run every Testability case, including missing evidence and dual-time replay. |
-| Operational feasibility | Before supported rollout, measure ingestion and query behavior on the deployed versions. Check retention capacity. Test schema migration/rollback and backup/restore. |
+| Contract/review | Security, Pipelines/Results and Argo reviewers agree on identity, mappings, profile rules, unsupported cases and ownership. |
+| Placement | Equivalent fixtures through real Results API and separate PostgreSQL prototypes; compare bytes, retention, authorization and operating costs. |
+| Reference workflow | Actual current-Konflux exports establish routing, tracking, applied parent resource, operator artifact and workload UIDs. Missing access, copy or selected-run receipts remain blockers to a complete trace. |
+| Correctness | Worked trace after deletion and all Testability outcomes, including missing evidence and both time cutoffs. |
+| Operations | Measure ingestion, query and retention behavior. Test migration, rollback and backup/restore before supported rollout. |
 
 ## References
 
-For layout examples, see the Q4 2026 PipelineRun-dependencies and credential-service proposals below.
-
+- [Released custom-event envelope schema](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/custom/schema.json).
+- [Tekton event formats](https://github.com/tektoncd/pipeline/blob/dff65f9f2609554fed00a6ad4cbd18c197e0ca2d/docs/events.md) and [event-controller configuration](https://github.com/tektoncd/pipeline/blob/dff65f9f2609554fed00a6ad4cbd18c197e0ca2d/config/config-events.yaml).
+- [Argo notification webhooks](https://github.com/argoproj/argo-cd/blob/4c145a90834b8068f517d854aa07f4e8f0817392/docs/operator-manual/notifications/services/webhook.md); [unmerged CDEvents proposal #24106](https://github.com/argoproj/argo-cd/pull/24106) and [pinned proposal](https://github.com/argoproj/argo-cd/blob/dcfaf6414c30b0c5403e0d6ae7920b7e4ac31e74/docs/proposals/argocd-cdevents-integration.md).
+- [Talk demo templates](https://github.com/argo-multiverse-labs/local-cluster/blob/0b8ee13b5aa9182843d7fbebc0506c8d6b85e7be/argo-cdviz/argocd/notifications-cdevents.yaml); [CDviz collector](https://github.com/cdviz-dev/cdviz-collector/tree/37d4c9716981ccb1f2faf381e58d38c4d5f9ccbc) and [Argo transformer](https://github.com/cdviz-dev/transformers-community/blob/c0f53205e7a23a1b9c83937f6e99aee4c4a287e0/argocd_notifications/to_v0_5.vrl).
+- [CDEvents CloudEvents binding](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/cloudevents-binding.md), [PipelineRun example](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/conformance/pipelinerun_finished.json) and [service-deployed example](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/conformance/service_deployed.json).
 - [ADR process and product/upstream scope](./0001-adopt-adrs.md).
-- [PipelineRun dependencies proposal #14](https://github.com/chmouel/osp-architecture/blob/c8cccdf532ff0571c616a58f69b29869e1e9dcec/ADR/0003-pipelinerun-dependencies.md) and [credential-service proposal #17](https://github.com/chmouel/osp-architecture/blob/32e5771fa8d384f2a7be64860080650605d3c4bf/ADR/0003-github-credential-service.md).
 - [CDEvents v0.5.1 specification](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/spec.md), [event links](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/links.md), [CI events](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/continuous-integration.md) and [deployment events](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/continuous-deployment.md).
 - [Argo Application fields](https://github.com/argoproj/argo-cd/blob/7cbfbe9b3677e33f8bd500797fb4ea10bed047b5/pkg/apis/application/v1alpha1/types.go), [tracking](https://github.com/argoproj/argo-cd/blob/7cbfbe9b3677e33f8bd500797fb4ea10bed047b5/docs/user-guide/resource_tracking.md) and [multiple sources](https://github.com/argoproj/argo-cd/blob/7cbfbe9b3677e33f8bd500797fb4ea10bed047b5/docs/user-guide/multiple_sources.md).
 - Konflux reference: [build-service build](https://github.com/konflux-ci/build-service/blob/4f3863f7bc1c31c2b627716b75182453933e56b9/.tekton/build-service-push.yaml), [promotion PipelineRun](https://github.com/redhat-appstudio/infra-deployments/blob/d544ce36099dd5f34049fef8532766e1027fbb55/.tekton/build-service-prod-overlay-update.yaml), [promotion Task](https://github.com/redhat-appstudio/infra-deployments/blob/d544ce36099dd5f34049fef8532766e1027fbb55/.tekton/tasks/promote-component.yaml) and [merged promotion PR 15213](https://github.com/redhat-appstudio/infra-deployments/pull/15213).
 - Konflux desired state: [production overlay](https://github.com/redhat-appstudio/infra-deployments/blob/d544ce36099dd5f34049fef8532766e1027fbb55/components/build-service/production/base/kustomization.yaml) and [build-service ApplicationSet](https://github.com/redhat-appstudio/infra-deployments/blob/d544ce36099dd5f34049fef8532766e1027fbb55/argo-cd-apps/base/member/infra-deployments/build-service/build-service.yaml).
+- Current reference configuration: [operator/ring promotion layout](https://github.com/redhat-appstudio/infra-deployments/blob/c05ae304f2306a99c91f10d5a20a86ebcdfe1795/components/konflux-operator/README.md), [Argo ApplicationSet](https://github.com/redhat-appstudio/infra-deployments/blob/c05ae304f2306a99c91f10d5a20a86ebcdfe1795/argo-cd-apps/overlays/rd-dev/konflux-operator/konflux-operator-appset.yaml) and [ring-0 operator pin](https://github.com/redhat-appstudio/infra-deployments/blob/c05ae304f2306a99c91f10d5a20a86ebcdfe1795/components/konflux-operator/rings/ring-0/base/invariant/kustomization.yaml).
+- Pinned operator ownership: [Konflux reconciliation](https://github.com/konflux-ci/konflux-ci/blob/2c522a51296f01b4cf32a4540386ae0a253bb3fb/operator/internal/controller/konflux/konflux_controller.go), [Build Service reconciliation](https://github.com/konflux-ci/konflux-ci/blob/2c522a51296f01b4cf32a4540386ae0a253bb3fb/operator/internal/controller/buildservice/konfluxbuildservice_controller.go) and [controller-reference application](https://github.com/konflux-ci/konflux-ci/blob/2c522a51296f01b4cf32a4540386ae0a253bb3fb/operator/pkg/tracking/tracking.go).
 - [Tekton PipelineRun](https://github.com/tektoncd/pipeline/blob/3449daa318e7868447688b4dfbc6ab4e5c838d3c/pkg/apis/pipeline/v1/pipelinerun_types.go), [TaskRun](https://github.com/tektoncd/pipeline/blob/3449daa318e7868447688b4dfbc6ab4e5c838d3c/pkg/apis/pipeline/v1/taskrun_types.go), [resolver provenance](https://github.com/tektoncd/pipeline/blob/3449daa318e7868447688b4dfbc6ab4e5c838d3c/pkg/apis/pipeline/v1/provenance.go) and [checkout commit result](https://github.com/tektoncd/catalog/blob/ee409b23543881457c2f35cbd630ea55732b1856/task/git-clone/0.9/git-clone.yaml).
 - [Kubernetes ownership fields](https://github.com/kubernetes/apimachinery/blob/398326f9ce6a1007d932b935b675435d6f5e1ad2/pkg/apis/meta/v1/types.go), [container status](https://github.com/kubernetes/api/blob/a2c84304d35fb510370c5281c8e3a2234cc81e46/core/v1/types.go) and [watch history](https://github.com/kubernetes/website/blob/542bad2ab92dd6ee7916b2b916d84cda64c77f6c/content/en/docs/reference/using-api/api-concepts.md).
 - [OCI image indexes](https://github.com/opencontainers/image-spec/blob/4feed4a6674e59d301b9294f187ac46acb2de99f/image-index.md).
@@ -286,11 +517,7 @@ For layout examples, see the Q4 2026 PipelineRun-dependencies and credential-ser
 - Proposed [TEP-0192](https://github.com/tektoncd/community/pull/1298) and [TEP-0193](https://github.com/tektoncd/community/pull/1301); [Results API TEP](https://github.com/tektoncd/community/blob/main/teps/0021-results-api.md).
 - Historical [capture PoC](https://github.com/waveywaves/release-trace/blob/b4adc1ac60a4a9b5bba2070cdf8e0656134ab7a7/docs/collector.md) and [offline history PoC](https://github.com/waveywaves/release-trace/blob/b4adc1ac60a4a9b5bba2070cdf8e0656134ab7a7/docs/offline.md).
 
+
 ## Change Log
 
-| Date | Author | Change Summary |
-| --- | --- | --- |
-| 2026-11-18 | @waveywaves | Initial proposed Tekton/Argo lineage ADR. |
-| 2026-11-19 | @waveywaves | Adopted CDEvents and outlined PostgreSQL storage. |
-| 2026-11-20 | @waveywaves | Expanded the central question, end-to-end process, architecture diagram, alternatives and acceptance evidence after review feedback. |
-| 2026-11-23 | @waveywaves | Grounded the proposal in Konflux build-service promotion and specified Argo collection, tracking, query and evidence gates. |
+2026-12-01: Restored detailed diagrams, contracts, delivery stages and evidence gates while retaining beginner explanations and removing repeated prose.
