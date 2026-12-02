@@ -12,29 +12,29 @@ tags: [pipelines, gitops, traceability]
 
 ## Prerequisites
 
-[Tekton PipelineRuns](https://tekton.dev/docs/pipelines/pipelineruns/) execute builds. An [Argo CD Application](https://argo-cd.readthedocs.io/en/stable/core_concepts/) deploys Git configuration; an [ApplicationSet](https://argo-cd.readthedocs.io/en/stable/user-guide/application-set/) generates Applications.
+[Tekton PipelineRuns](https://tekton.dev/docs/pipelines/pipelineruns/) execute builds. [Argo Applications](https://argo-cd.readthedocs.io/en/stable/core_concepts/) deploy Git configuration; [ApplicationSets](https://argo-cd.readthedocs.io/en/stable/user-guide/application-set/) generate Applications.
 
 ## Context
 
-Trace workload images to source commits and build runs, including after pruning. Two runs can produce the same digest. Save which run was selected for the GitOps change; Argo cannot infer that choice from identical images.
+Trace deployed images to source commits and build runs after pruning. Identical digests can come from different runs; save the selected build-to-GitOps relationship because Argo cannot infer it.
 
 ## Scope
 
-Cover Tekton builds and Argo-managed Deployments, ReplicaSets and Pods. Konflux build-service is a reference workload, not a prerequisite. Promotion automation, signing services and new core Tekton APIs remain outside scope.
+Cover generic Tekton and Argo installations, including Deployments, ReplicaSets and Pods. Retain optional Kargo promotion evidence. Promotion automation, signing services and core API changes remain outside scope.
 
 ## Decision Drivers
 
-Compare evidence coverage with the components an installation must maintain. Consider API load, capture gaps, storage, upgrades and recovery. Continuous changes alone do not establish that polling is inefficient.
+Compare evidence coverage, onboarding and operating effort. Continuous changes alone do not establish polling inefficiency.
 
 ## Decision
 
-Keep implementation selection open. Compare the earlier CDEvents proposal with continuous watch/pull collection before choosing transport, representation or storage placement. No broker or database placement is approved by this ADR.
+Keep implementation, transport and storage selection open until the alternatives are compared on representative installations.
 
-[CDEvents defines event meaning](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/spec.md); pub/sub distributes messages. Watch/pull collectors can also produce CDEvents. An internal observation model avoids that mapping but still needs versioned identities and relationship rules.
+[CDEvents defines event meaning](https://github.com/cdevents/spec/blob/df02ce0b6563a13bf35cc109993b03b18da8a14a/spec.md); pub/sub distributes messages. Either collection model can use CDEvents. Internal observations still need a versioned contract.
 
 ### Architectural Overview
 
-The alternatives share an authorized query API returning a versioned graph, evidence and missing links to CLI or Console clients. A user could see two matching builds with the selected run marked unknown.
+Both models expose an authorized graph API for CLI/Console clients, returning evidence, gaps and candidate builds when selection is unknown.
 
 #### A. Push and CDEvents, with optional durable pub/sub
 
@@ -49,9 +49,9 @@ flowchart TB
   S --> Q["Authorized query API"]
 ```
 
-The earlier design uses direct HTTP ingestion. A broker adds buffering and independent consumers, but requires a chosen durable implementation, retention and delivery policies. A background thread alone does not establish durability.
+Direct HTTP avoids a broker. Durable pub/sub adds buffering and independent consumers, with extra capacity and delivery policies. A background thread does not establish durability.
 
-[Inspected Tekton output](https://github.com/tektoncd/pipeline/blob/dff65f9f2609554fed00a6ad4cbd18c197e0ca2d/docs/events.md) is native CloudEvents. [Argo Notifications](https://github.com/argoproj/argo-cd/blob/4c145a90834b8068f517d854aa07f4e8f0817392/docs/operator-manual/notifications/services/webhook.md) supports templates/webhooks. Both need reviewed mappings for this contract. Reuse suitable receivers; broker delivery cannot recover evidence never published.
+[Tekton CloudEvents](https://github.com/tektoncd/pipeline/blob/dff65f9f2609554fed00a6ad4cbd18c197e0ca2d/docs/events.md) and [Argo webhook templates](https://github.com/argoproj/argo-cd/blob/4c145a90834b8068f517d854aa07f4e8f0817392/docs/operator-manual/notifications/services/webhook.md) need reviewed CDEvents mappings. Brokers cannot recover unpublished evidence.
 
 #### B. Continuous watch/pull and retained observations
 
@@ -64,57 +64,78 @@ flowchart TB
   S --> Q["Authorized query API"]
 ```
 
-Use [client-go informers](https://pkg.go.dev/k8s.io/client-go/informers) for Kubernetes-backed resources, and source-appropriate reads elsewhere. A watch is a client-initiated stream, not periodic batch polling. Save observations before advancing collection checkpoints; on restart, resume or relist and record gaps. Expired watch history cannot reconstruct deleted objects.
+Reuse [client-go informers](https://pkg.go.dev/k8s.io/client-go/informers). Watches stream changes; poll other sources as needed. Save observations before checkpointing. Resume or relist after interruption and report missing history.
 
 ### Implementation Details
 
-Both retained-history options need scoped collectors, durable observations and relationship resolution. PostgreSQL is a candidate; compare extending Results using the same evidence and retention requirements. Full logs and artifacts stay in existing stores.
+Collectors and queries can share one Go service. Compare PostgreSQL with extending Results; preserve full logs/artifacts in existing stores.
 
-Keep cluster/namespace/object UIDs, container imageIDs and observation times. Separate Kubernetes ownership from Argo management. Bind a sync to the actual workload and verify OCI index/platform relationships; status or a matching tag alone is insufficient. Return candidates when promotion/apply evidence is absent.
+Retain cluster/namespace/object identities, container imageIDs and timestamps. Separate Argo management from ownership; require saved apply evidence and verified OCI index/platform relationships.
+
+Where [Kargo](https://docs.kargo.io/user-guide/core-concepts/) is used, retain Promotion/Stage/Freight references, artifact digests and resulting GitOps commits. Capture build selection and Argo apply evidence separately.
 
 ## Considered Options
 
 | Approach | Benefit | Installation and maintenance cost |
 | --- | --- | --- |
-| Direct CDEvents push | Shared event contract; no added broker. | Producer templates, mappings, receiver availability and recovery from missed deliveries. |
-| CDEvents with durable pub/sub | Buffering, fan-out and replay within broker retention. | Broker capacity/HA, permissions, upgrades, subscriptions and failed-delivery handling; database history still needed. |
-| Continuous watch/pull | No need for a producer webhook or broker. | API credentials/load, watch recovery, adapter upgrades and history storage. |
-| Periodic polling | Simple where watch/change feeds are unavailable. | Interval-dependent delays and missed intermediate states; measure API cost. |
-| On-demand reads / no history service | Lowest added deployment burden. | Depends on surviving APIs/archives; cannot promise history after deletion. |
+| Direct CDEvents push | Shared contract; no broker. | Producer configuration, receiver availability and missed deliveries. |
+| Durable pub/sub | Buffering, fan-out, bounded replay. | Broker operations, consumer lag and history storage. |
+| Continuous watch/pull | No producer webhooks necessary. | API access, watch recovery and history storage. |
+| Periodic polling | Simple without change feeds. | Delay, missed transitions and API load. |
+| On-demand reads / no history | Lowest added deployment burden. | Only surviving API/archive evidence. |
 
-Broker guarantees depend on implementation and configured [delivery policies](https://knative.dev/docs/eventing/event-delivery/). Watch history is also [bounded](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes). Neither guarantees complete lineage.
+Broker guarantees depend on [delivery policies](https://knative.dev/docs/eventing/event-delivery/); [watch history is bounded](https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes). Neither guarantees complete lineage.
+
+### Onboarding and configuration drift
+
+| Model | Onboarding benefit and cost | Drift to manage |
+| --- | --- | --- |
+| Push | Outbound delivery suits sites without central API access. Configure triggers/templates, subscriptions, TLS and publisher identity; manage a broker if added. | Templates, endpoint URLs, credentials and mapping versions can diverge across teams. Central defaults reduce repeated setup; overrides remain. |
+| Watch/pull | Central configuration avoids producer changes. Register APIs, scoped RBAC and credentials; ensure collector reachability or deploy local collectors. | Namespace selectors, permissions, source-version mappings and credentials can diverge or silently reduce coverage. |
+
+Version configuration for both models and audit coverage. Drift depends on installation layout; no quantity is measured here.
+
+### Bottlenecks by installation layout
+
+| Layout | Push risks to measure | Watch/pull risks to measure |
+| --- | --- | --- |
+| Small, single cluster | Broker overhead may exceed need. | Collector/database overhead and API load. |
+| Many clusters/versions or bursty builds | Template drift, ingress pressure, broker quotas, and consumer backlog. | Watch count, relists, API throttling and adapter compatibility. |
+| Egress-only or disconnected sites | Requires a reachable receiver/broker; long outages can exceed delivery retention. | Central API access may be impossible; local collection still needs storage/export arrangements. |
+
+Existing brokers retain tenancy/quota obligations. Both models share database write limits and Git/registry rate limits.
 
 ## Consequences
 
-Retained observations can survive upstream pruning. Every history option adds maintenance and can miss evidence. CDEvents improves interchange; an internal model narrows integration work but creates a contract to maintain.
+Retained history survives pruning when captured. CDEvents aids interchange; all models need maintained mappings and explicit gaps.
 
 ## Dependencies
 
-Validate supported Tekton, Argo, Kubernetes and Results versions. Chains-oriented output names do not prove signed provenance. Structured artifact APIs may supply future inputs; they are not prerequisites.
+Validate source versions. Chains-oriented names do not prove signed provenance; future artifact APIs are optional inputs.
 
 ## Security & Compliance
 
-Use scoped read-only identities, trusted tenant/cluster registration and namespace authorization. Authenticate push publishers and ingestion. Avoid Secret API access. Registry reads use separately managed pull credentials. Retain only permitted evidence and authorize historical queries using current permissions.
+Use scoped read-only identities and trusted tenant/cluster registration. Authenticate ingestion, avoid Secret API access, and manage registry pull credentials separately. Authorize historical queries using current permissions.
 
 ## Compatibility & Migration
 
-Collection is opt-in. Backfill surviving records only. Version stored observations; rollback stops collection/query access without changing Tekton or Argo reconciliation.
+Opt in; backfill surviving records only. Version observations. Rollback stops collection/query access without changing reconciliation.
 
 ## Operational Readiness
 
-Assign collector, broker and database responsibilities where applicable. Monitor capture lag, gaps and query limits. Agree retention, credential rotation and backup/restore procedures before support.
+Assign owners. Monitor capture gaps; agree retention, credential rotation and backup/restore.
 
 ## Testability
 
-Compare identical fixtures covering pruning/recreation, absent promotion/apply evidence, multiple builds/containers, OCI index mismatch and tenant isolation. Exercise duplicate/out-of-order delivery, expired watches and outages. Historical answers must distinguish event time from when evidence became known.
+Test pruning/recreation, missing promotion/apply evidence, multiple builds/containers, OCI mismatch and tenant isolation. Exercise duplicates, expired watches and outages. Distinguish event time from knowledge time.
 
 ## Acceptance Criteria
 
-Compare read-only resolution paths, then prototype retained history. Measure API load, delivery lag, storage and recovery effort under the same workload; name who operates each added component. Complete replay/restore tests and reviewer agreement before selecting an implementation. Actual Konflux exports remain unavailable; synthetic fixtures do not validate that deployment.
+Prototype resolution, then retention. Compare configuration touchpoints per application/cluster, onboarding steps, drift/coverage failures, API load, lag, storage and recovery under identical workloads. Complete replay/restore tests and reviewer agreement before choosing.
 
 ## References
 
-The linked producer, CDEvents, Kubernetes and delivery specifications ground this comparison. The [previous detailed proposal](https://github.com/waveywaves/architecture/blob/627f21d72c8f364173286fd795eaff304c1358de/ADR/0008-tekton-argo-deployment-lineage.md) retains payload examples and unresolved evidence gates.
+The [earlier proposal](https://github.com/waveywaves/architecture/blob/627f21d72c8f364173286fd795eaff304c1358de/ADR/0008-tekton-argo-deployment-lineage.md) retains detailed examples.
 
 ## Change Log
 
@@ -122,3 +143,4 @@ The linked producer, CDEvents, Kubernetes and delivery specifications ground thi
 | --- | --- | --- |
 | 2026-12-01 | @waveywaves | Restored detailed diagrams, contracts, delivery stages and evidence gates. |
 | 2026-12-02 | @waveywaves | Condensed the proposal and compared collection alternatives and operating costs. |
+| 2026-12-02 | @waveywaves | Added onboarding, drift, bottlenecks and optional Kargo evidence. |
